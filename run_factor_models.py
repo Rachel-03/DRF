@@ -32,7 +32,7 @@ for p in (TABLES, REPORTS, RAW):
 LOG = logging.getLogger("DRF_Factor_Models")
 FF3_URL = (
     "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/"
-    "F-F_Asia_Pacific_ex_Japan_3_Factors_CSV.zip"
+    "Asia_Pacific_ex_Japan_3_Factors_CSV.zip"
 )
 FX_TICKER = "TWD=X"  # TWD per USD
 
