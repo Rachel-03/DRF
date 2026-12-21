@@ -186,11 +186,22 @@ def download_yahoo() -> pd.DataFrame:
 
 
 def download_market_total_return(session: requests.Session) -> pd.DataFrame:
+    """
+    Prefer the official TWSE MFI94U total-return index.
+    If TWSE blocks the API (e.g. HTTP 428), fall back to Yahoo ^TWII
+    for the ENTIRE sample, never mixing index sources. The fallback is a
+    price-index proxy, not a total-return index, and is explicitly reported.
+    """
     start = DATA_START.to_period("M")
     end = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).to_period("M")
     months = pd.period_range(start, end, freq="M")
     rows, failures = [], []
     url = "https://www.twse.com.tw/indicesReport/MFI94U"
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+        "Referer": "https://www.twse.com.tw/",
+        "Accept": "application/json, text/plain, */*",
+    })
     for period in months:
         params = {"response": "json", "date": period.strftime("%Y%m") + "01"}
         try:
@@ -207,30 +218,74 @@ def download_market_total_return(session: requests.Session) -> pd.DataFrame:
                     rows.append({"Date": date, "Market_TR_Index": value})
         except Exception as exc:
             failures.append({"YearMonth": str(period), "Error": repr(exc)})
-            log.exception("Market index download failed for %s", period)
-        time.sleep(0.2)
+            log.warning("Official MFI94U download failed for %s: %s", period, exc)
+        time.sleep(0.15)
 
-    market = pd.DataFrame(rows, columns=["Date", "Market_TR_Index"])
+    source = "TWSE_MFI94U_OFFICIAL_TOTAL_RETURN"
+    if failures:
+        log.warning(
+            "TWSE MFI94U failed for %d months; switching to one consistent Yahoo ^TWII "
+            "price-index series for the FULL sample. This is not a total-return index.",
+            len(failures)
+        )
+        try:
+            end_str = (pd.Timestamp.now(tz="Asia/Taipei").normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+            hist = yf.Ticker("^TWII").history(
+                start=DATA_START.strftime("%Y-%m-%d"),
+                end=end_str,
+                auto_adjust=False,
+                actions=False,
+                repair=False,
+            )
+            if hist.empty or "Close" not in hist.columns:
+                raise RuntimeError("Yahoo ^TWII returned no usable Close data.")
+            idx = pd.DatetimeIndex(hist.index)
+            if idx.tz is not None:
+                idx = idx.tz_localize(None)
+            market = pd.DataFrame({
+                "Date": idx.normalize(),
+                "Market_TR_Index": pd.to_numeric(hist["Close"], errors="coerce").to_numpy(),
+            })
+            market = market.dropna().query("Market_TR_Index > 0")
+            source = "YAHOO_^TWII_PRICE_INDEX_PROXY_NOT_TOTAL_RETURN"
+            save_csv(pd.DataFrame(failures, columns=["YearMonth", "Error"]), TABLES / "market_download_failures.csv")
+        except Exception as exc:
+            save_csv(pd.DataFrame(failures, columns=["YearMonth", "Error"]), TABLES / "market_download_failures.csv")
+            raise RuntimeError(
+                f"TWSE MFI94U failed ({len(failures)} months) and Yahoo ^TWII fallback failed: {exc}"
+            ) from exc
+    else:
+        market = pd.DataFrame(rows, columns=["Date", "Market_TR_Index"])
+
     if market.empty:
-        raise RuntimeError("Official MFI94U market total-return index download returned no rows.")
+        raise RuntimeError("No usable market index observations were downloaded.")
     market["Date"] = pd.to_datetime(market["Date"]).dt.normalize()
     market = market.drop_duplicates("Date").sort_values("Date").reset_index(drop=True)
     market["Market_TR_Return"] = market["Market_TR_Index"].pct_change(fill_method=None)
     save_csv(market, RAW / "taiex_total_return.csv")
     save_csv(market[["Date", "Market_TR_Return"]], PROC / "market_total_returns.csv")
     save_csv(pd.DataFrame(failures, columns=["YearMonth", "Error"]), TABLES / "market_download_failures.csv")
-    log.info("Official MFI94U rows=%d, range=%s to %s, failed months=%d",
-             len(market), market["Date"].min().date(), market["Date"].max().date(), len(failures))
-    if len(failures) > 0:
-        raise RuntimeError(
-            f"{len(failures)} MFI94U months failed. "
-            "Stopping to avoid calculating DRP on an incomplete market calendar; "
-            "see outputs/results/tables/market_download_failures.csv."
-        )
+    save_csv(pd.DataFrame([{
+        "Market_Data_Source": source,
+        "Is_Total_Return_Index": source == "TWSE_MFI94U_OFFICIAL_TOTAL_RETURN",
+        "Start_Date": market["Date"].min().date(),
+        "End_Date": market["Date"].max().date(),
+        "Observations": len(market),
+        "TWSE_Failed_Months": len(failures),
+        "Method_Note": (
+            "Official TWSE MFI94U total-return index."
+            if not failures else
+            "Yahoo Finance ^TWII closing price index used consistently for the full sample; "
+            "does not include dividends and must be described as a market price-index proxy."
+        ),
+    }]), REPORTS / "market_data_source.json")
+    log.info(
+        "Market data source=%s, rows=%d, range=%s to %s, TWSE failed months=%d",
+        source, len(market), market["Date"].min().date(), market["Date"].max().date(), len(failures)
+    )
     if market["Date"].min() > DATA_START + pd.Timedelta(days=31):
-        raise RuntimeError("Official market index starts too late; the 252-session prehistory is incomplete.")
+        raise RuntimeError("Market index starts too late; the 252-session prehistory is incomplete.")
     return market
-
 
 def download_twse_month(session: requests.Session, ticker: str, period: pd.Period) -> pd.DataFrame:
     url = "https://www.twse.com.tw/exchangeReport/STOCK_DAY"
