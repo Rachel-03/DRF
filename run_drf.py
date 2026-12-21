@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+DRF Taiwan Equity Research
+Fully reproducible GitHub Actions pipeline.
+
+Data sources:
+- Yahoo Finance via yfinance: adjusted stock prices and corporate actions.
+- TWSE MFI94U: official Taiwan weighted stock price total-return index.
+- TWSE STOCK_DAY / TPEx tradingStock: official raw prices used to validate and
+  reconstruct missing Yahoo adjusted-close observations only when the local
+  adjustment factor is stable and no nearby corporate action is present.
+
+Research design:
+- Data start: 2013-01-01
+- Backtest start: 2014-01-01
+- End date: current date (inclusive, subject to source availability)
+- DRP: average stock daily return on market-down days in the trailing 252
+  official market sessions; at least 30 valid downside observations.
+- Monthly formation; five equal-weight portfolios; DRF = Q5 - Q1.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import sys
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+
+# -----------------------------
+# Configuration
+# -----------------------------
+ROOT = Path(__file__).resolve().parent
+OUT = ROOT / "outputs"
+RAW = OUT / "data" / "raw"
+PROC = OUT / "data" / "processed"
+TABLES = OUT / "results" / "tables"
+FIGURES = OUT / "results" / "figures"
+REPORTS = OUT / "reports"
+for folder in (RAW, PROC, TABLES, FIGURES, REPORTS):
+    folder.mkdir(parents=True, exist_ok=True)
+
+DATA_START = pd.Timestamp(os.getenv("DRF_DATA_START", "2013-01-01"))
+RESEARCH_START = pd.Timestamp(os.getenv("DRF_RESEARCH_START", "2014-01-01"))
+LOOKBACK = int(os.getenv("DRF_LOOKBACK", "252"))
+MIN_DOWNSIDE = int(os.getenv("DRF_MIN_DOWNSIDE", "30"))
+MIN_OVERLAP = int(os.getenv("DRF_MIN_OVERLAP", "3"))
+FACTOR_CV_MAX = float(os.getenv("DRF_FACTOR_CV_MAX", "0.001"))
+FACTOR_WINDOW_DAYS = int(os.getenv("DRF_FACTOR_WINDOW_DAYS", "10"))
+HOLDING_PERIODS = [1, 2, 3, 6, 12, 24]
+MARKET_TICKER = "^TWII"
+
+TWSE_STOCKS = [
+    "2330.TW", "2317.TW", "2454.TW", "2308.TW", "2303.TW",
+    "2382.TW", "2881.TW", "2882.TW", "2886.TW", "2891.TW",
+    "2884.TW", "2885.TW", "2002.TW", "1301.TW", "1303.TW",
+    "1326.TW", "1216.TW", "1101.TW", "2603.TW", "2615.TW",
+    "2618.TW", "2379.TW", "3034.TW", "3008.TW", "3711.TW"
+]
+TPEX_STOCKS = ["6488.TWO", "5347.TWO", "3105.TWO", "6147.TWO", "8299.TWO"]
+STOCKS = TWSE_STOCKS + TPEX_STOCKS
+TICKERS = STOCKS + [MARKET_TICKER]
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler(REPORTS / "drf_run.log", encoding="utf-8")
+    ],
+)
+log = logging.getLogger("DRF")
+
+
+def save_csv(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index=False, encoding="utf-8-sig")
+
+
+def parse_roc_date(value: Any) -> pd.Timestamp | pd.NaT:
+    s = str(value).strip().replace("年", "/").replace("月", "/").replace("日", "")
+    m = re.search(r"(\d{2,4})[/-](\d{1,2})[/-](\d{1,2})", s)
+    if not m:
+        return pd.NaT
+    year, month, day = map(int, m.groups())
+    if year < 1911:
+        year += 1911
+    try:
+        return pd.Timestamp(year=year, month=month, day=day)
+    except ValueError:
+        return pd.NaT
+
+
+def clean_num(value: Any) -> float:
+    if value is None:
+        return np.nan
+    return pd.to_numeric(
+        str(value).replace(",", "").replace("--", "").strip(),
+        errors="coerce"
+    )
+
+
+def request_json(session: requests.Session, url: str, params: dict,
+                 retries: int = 4) -> dict:
+    last_exc = None
+    for attempt in range(1, retries + 1):
+        try:
+            response = session.get(url, params=params, timeout=45)
+            response.raise_for_status()
+            return response.json()
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(attempt * 1.5)
+    raise RuntimeError(f"API request failed after {retries} attempts: {last_exc}")
+
+
+def download_yahoo() -> pd.DataFrame:
+    end_exclusive = (pd.Timestamp.now(tz="Asia/Taipei").date() + pd.Timedelta(days=1))
+    end_str = pd.Timestamp(end_exclusive).strftime("%Y-%m-%d")
+    rows = []
+    failed = []
+    log.info("Downloading %d Yahoo symbols from %s to %s (end exclusive)",
+             len(TICKERS), DATA_START.date(), end_str)
+
+    for ticker in TICKERS:
+        try:
+            hist = yf.Ticker(ticker).history(
+                start=DATA_START.strftime("%Y-%m-%d"),
+                end=end_str,
+                auto_adjust=False,
+                actions=True,
+                repair=True
+            )
+            if hist.empty:
+                failed.append({"Ticker": ticker, "Error": "EMPTY_HISTORY"})
+                log.warning("Yahoo returned no rows: %s", ticker)
+                continue
+            idx = pd.to_datetime(hist.index)
+            if getattr(idx, "tz", None) is not None:
+                idx = idx.tz_localize(None)
+            hist = hist.copy()
+            hist["Date"] = idx.normalize()
+            for col in ["Close", "Adj Close", "Volume", "Dividends", "Stock Splits"]:
+                if col not in hist.columns:
+                    hist[col] = np.nan
+            part = pd.DataFrame({
+                "Date": hist["Date"],
+                "Ticker": ticker,
+                "Close": pd.to_numeric(hist["Close"], errors="coerce").to_numpy(),
+                "Adj_Close": pd.to_numeric(hist["Adj Close"], errors="coerce").to_numpy(),
+                "Volume": pd.to_numeric(hist["Volume"], errors="coerce").to_numpy(),
+                "Dividends": pd.to_numeric(hist["Dividends"], errors="coerce").fillna(0).to_numpy(),
+                "Stock_Splits": pd.to_numeric(hist["Stock Splits"], errors="coerce").fillna(0).to_numpy(),
+            })
+            rows.append(part)
+            log.info("Yahoo %s: %d rows", ticker, len(part))
+        except Exception as exc:
+            failed.append({"Ticker": ticker, "Error": repr(exc)})
+            log.exception("Yahoo download failed for %s", ticker)
+        time.sleep(0.25)
+
+    if not rows:
+        raise RuntimeError("Yahoo returned no usable data for any ticker.")
+    raw = pd.concat(rows, ignore_index=True)
+    raw = raw.drop_duplicates(["Date", "Ticker"], keep="last").sort_values(["Ticker", "Date"])
+    save_csv(raw, RAW / "yahoo_raw_prices.csv")
+    save_csv(pd.DataFrame(failed, columns=["Ticker", "Error"]), TABLES / "yahoo_download_failures.csv")
+    missing = sorted(set(TICKERS) - set(raw["Ticker"].unique()))
+    if missing:
+        raise RuntimeError(f"Yahoo download missing required symbols: {missing}")
+    return raw
+
+
+def download_market_total_return(session: requests.Session) -> pd.DataFrame:
+    start = DATA_START.to_period("M")
+    end = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).to_period("M")
+    months = pd.period_range(start, end, freq="M")
+    rows, failures = [], []
+    url = "https://www.twse.com.tw/indicesReport/MFI94U"
+    for period in months:
+        params = {"response": "json", "date": period.strftime("%Y%m") + "01"}
+        try:
+            js = request_json(session, url, params)
+            if str(js.get("stat", "")).upper() != "OK":
+                failures.append({"YearMonth": str(period), "Error": str(js.get("stat"))})
+                continue
+            for row in js.get("data", []):
+                if len(row) < 2:
+                    continue
+                date = parse_roc_date(row[0])
+                value = clean_num(row[1])
+                if pd.notna(date) and pd.notna(value) and value > 0:
+                    rows.append({"Date": date, "Market_TR_Index": value})
+        except Exception as exc:
+            failures.append({"YearMonth": str(period), "Error": repr(exc)})
+            log.exception("Market index download failed for %s", period)
+        time.sleep(0.2)
+
+    market = pd.DataFrame(rows, columns=["Date", "Market_TR_Index"])
+    if market.empty:
+        raise RuntimeError("Official MFI94U market total-return index download returned no rows.")
+    market["Date"] = pd.to_datetime(market["Date"]).dt.normalize()
+    market = market.drop_duplicates("Date").sort_values("Date").reset_index(drop=True)
+    market["Market_TR_Return"] = market["Market_TR_Index"].pct_change(fill_method=None)
+    save_csv(market, RAW / "taiex_total_return.csv")
+    save_csv(market[["Date", "Market_TR_Return"]], PROC / "market_total_returns.csv")
+    save_csv(pd.DataFrame(failures, columns=["YearMonth", "Error"]), TABLES / "market_download_failures.csv")
+    log.info("Official MFI94U rows=%d, range=%s to %s, failed months=%d",
+             len(market), market["Date"].min().date(), market["Date"].max().date(), len(failures))
+    if len(failures) > 0:
+        log.warning("Some MFI94U months failed. Check market_download_failures.csv.")
+    return market
+
+
+def download_twse_month(session: requests.Session, ticker: str, period: pd.Period) -> pd.DataFrame:
+    url = "https://www.twse.com.tw/exchangeReport/STOCK_DAY"
+    params = {
+        "response": "json",
+        "date": period.strftime("%Y%m") + "01",
+        "stockNo": ticker.replace(".TW", "")
+    }
+    js = request_json(session, url, params)
+    if str(js.get("stat", "")).upper() != "OK":
+        raise RuntimeError(f"TWSE stat={js.get('stat')}")
+    df = pd.DataFrame(js.get("data", []), columns=js.get("fields", []))
+    if df.empty:
+        return pd.DataFrame(columns=["Date", "Ticker", "Official_Close"])
+    df.columns = [str(c).replace(" ", "").strip() for c in df.columns]
+    if not {"日期", "收盤價"}.issubset(df.columns):
+        raise RuntimeError(f"Unexpected TWSE fields: {df.columns.tolist()}")
+    out = pd.DataFrame({
+        "Date": df["日期"].map(parse_roc_date),
+        "Ticker": ticker,
+        "Official_Close": df["收盤價"].map(clean_num)
+    })
+    return out.dropna(subset=["Date", "Official_Close"]).query("Official_Close > 0")
+
+
+def download_tpex_month(session: requests.Session, ticker: str, period: pd.Period) -> pd.DataFrame:
+    url = "https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock"
+    params = {
+        "code": ticker.replace(".TWO", ""),
+        "date": period.strftime("%Y/%m") + "/01",
+        "response": "json"
+    }
+    js = request_json(session, url, params)
+    if str(js.get("stat", "")).lower() != "ok":
+        raise RuntimeError(f"TPEx stat={js.get('stat')}")
+    tables = js.get("tables", []) or []
+    table = next((x for x in tables if "個股日成交資訊" in str(x.get("title", ""))), None)
+    if table is None:
+        return pd.DataFrame(columns=["Date", "Ticker", "Official_Close"])
+    df = pd.DataFrame(table.get("data", []), columns=table.get("fields", []))
+    if df.empty:
+        return pd.DataFrame(columns=["Date", "Ticker", "Official_Close"])
+    df.columns = [str(c).replace(" ", "").strip() for c in df.columns]
+    if not {"日期", "收盤"}.issubset(df.columns):
+        raise RuntimeError(f"Unexpected TPEx fields: {df.columns.tolist()}")
+    out = pd.DataFrame({
+        "Date": df["日期"].map(parse_roc_date),
+        "Ticker": ticker,
+        "Official_Close": df["收盤"].map(clean_num)
+    })
+    return out.dropna(subset=["Date", "Official_Close"]).query("Official_Close > 0")
+
+
+def supplement_missing_prices(yahoo: pd.DataFrame, market: pd.DataFrame,
+                              session: requests.Session) -> tuple[pd.DataFrame, pd.DataFrame]:
+    market_dates = pd.DatetimeIndex(market.loc[market["Market_TR_Index"].notna(), "Date"])
+    yahoo_dates = {
+        ticker: set(pd.to_datetime(g["Date"]).dt.normalize())
+        for ticker, g in yahoo[yahoo["Ticker"].isin(STOCKS)].groupby("Ticker")
+    }
+    tasks = []
+    for ticker in STOCKS:
+        for date in market_dates:
+            if date not in yahoo_dates.get(ticker, set()):
+                tasks.append({
+                    "Date": date, "Ticker": ticker,
+                    "YearMonth": date.strftime("%Y%m"),
+                    "Market_Type": "TPEx" if ticker.endswith(".TWO") else "TWSE"
+                })
+    task_df = pd.DataFrame(tasks, columns=["Date", "Ticker", "YearMonth", "Market_Type"])
+    save_csv(task_df, TABLES / "official_price_retrieval_tasks.csv")
+    log.info("Official missing-price targets: %d", len(task_df))
+    if task_df.empty:
+        empty = pd.DataFrame(columns=["Date", "Ticker", "Official_Close"])
+        save_csv(empty, RAW / "official_missing_raw_prices.csv")
+        save_csv(pd.DataFrame(columns=["Date","Ticker","YearMonth","Market_Type","Status","Error"]),
+                 TABLES / "official_price_retrieval_audit.csv")
+        return empty, task_df
+
+    month_groups = task_df[["Ticker", "YearMonth", "Market_Type"]].drop_duplicates()
+    official_months, audit = [], []
+    for row in month_groups.itertuples(index=False):
+        period = pd.Period(str(row.YearMonth), freq="M")
+        try:
+            if row.Market_Type == "TWSE":
+                part = download_twse_month(session, row.Ticker, period)
+            else:
+                part = download_tpex_month(session, row.Ticker, period)
+            if not part.empty:
+                official_months.append(part)
+            audit.append({
+                "Ticker": row.Ticker, "YearMonth": row.YearMonth,
+                "Market_Type": row.Market_Type,
+                "Status": "API_OK_WITH_ROWS" if not part.empty else "API_OK_NO_ROWS",
+                "Error": ""
+            })
+        except Exception as exc:
+            audit.append({
+                "Ticker": row.Ticker, "YearMonth": row.YearMonth,
+                "Market_Type": row.Market_Type, "Status": "API_FAILED",
+                "Error": repr(exc)
+            })
+            log.warning("Official data failed for %s %s: %s", row.Ticker, row.YearMonth, exc)
+        time.sleep(0.25)
+
+    official_month = (
+        pd.concat(official_months, ignore_index=True)
+        if official_months else pd.DataFrame(columns=["Date", "Ticker", "Official_Close"])
+    )
+    official_month = official_month.drop_duplicates(["Date", "Ticker"]).sort_values(["Ticker", "Date"])
+    target = task_df.merge(official_month, on=["Date", "Ticker"], how="left")
+    found = target.dropna(subset=["Official_Close"]).copy()
+    not_found = target[target["Official_Close"].isna()].copy()
+    save_csv(official_month, RAW / "official_monthly_overlap_prices.csv")
+    save_csv(found[["Date","Ticker","Official_Close"]], RAW / "official_missing_raw_prices.csv")
+    save_csv(not_found, TABLES / "official_prices_not_found.csv")
+    save_csv(pd.DataFrame(audit), TABLES / "official_price_retrieval_audit.csv")
+    log.info("Official rows found=%d; target not found=%d; API errors=%d",
+             len(found), len(not_found), sum(x["Status"] == "API_FAILED" for x in audit))
+    return official_month, task_df
+
+
+def validate_and_build_prices(yahoo: pd.DataFrame, official_month: pd.DataFrame,
+                              targets: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    y = yahoo.copy()
+    y["Date"] = pd.to_datetime(y["Date"]).dt.normalize()
+    off = official_month.copy()
+    if off.empty:
+        off = pd.DataFrame(columns=["Date", "Ticker", "Official_Close"])
+    off["Date"] = pd.to_datetime(off["Date"]).dt.normalize()
+
+    overlap = off.merge(
+        y[["Date", "Ticker", "Adj_Close", "Dividends", "Stock_Splits"]],
+        on=["Date", "Ticker"], how="inner", validate="one_to_one"
+    )
+    overlap["Adjustment_Factor"] = overlap["Adj_Close"] / overlap["Official_Close"]
+    overlap = overlap.replace([np.inf, -np.inf], np.nan).dropna(subset=["Adjustment_Factor"])
+    overlap = overlap[
+        (overlap["Official_Close"] > 0) &
+        (overlap["Adj_Close"] > 0) &
+        (overlap["Adjustment_Factor"] > 0)
+    ].copy()
+
+    records = []
+    if targets.empty:
+        targets = pd.DataFrame(columns=["Date", "Ticker"])
+    for row in targets.itertuples(index=False):
+        date = pd.Timestamp(row.Date).normalize()
+        ticker = row.Ticker
+        official_row = off[(off["Date"] == date) & (off["Ticker"] == ticker)]
+        official_close = official_row["Official_Close"].iloc[0] if not official_row.empty else np.nan
+
+        w = overlap[
+            (overlap["Ticker"] == ticker) &
+            (overlap["Date"] >= date - pd.Timedelta(days=FACTOR_WINDOW_DAYS)) &
+            (overlap["Date"] <= date + pd.Timedelta(days=FACTOR_WINDOW_DAYS))
+        ]
+        event_window = y[
+            (y["Ticker"] == ticker) &
+            (y["Date"] >= date - pd.Timedelta(days=FACTOR_WINDOW_DAYS)) &
+            (y["Date"] <= date + pd.Timedelta(days=FACTOR_WINDOW_DAYS))
+        ]
+        corporate_action = (
+            event_window["Dividends"].fillna(0).ne(0).any() or
+            event_window["Stock_Splits"].fillna(0).ne(0).any()
+        )
+        n = len(w)
+        factor_mean = w["Adjustment_Factor"].mean() if n else np.nan
+        factor_std = w["Adjustment_Factor"].std(ddof=1) if n > 1 else np.nan
+        cv = (
+            factor_std / abs(factor_mean)
+            if pd.notna(factor_mean) and factor_mean != 0 and pd.notna(factor_std)
+            else np.nan
+        )
+        stable = n >= MIN_OVERLAP and pd.notna(cv) and cv <= FACTOR_CV_MAX
+        passed = stable and not corporate_action and pd.notna(official_close) and official_close > 0
+        records.append({
+            "Date": date, "Ticker": ticker, "Official_Close": official_close,
+            "Overlap_Count": n, "Factor_Mean": factor_mean,
+            "Factor_Std": factor_std, "Factor_CV": cv,
+            "Corporate_Action_Nearby": corporate_action,
+            "Validation_Status": "PASS" if passed else "REVIEW_REQUIRED",
+            "Reconstructed_Adj_Close": official_close * factor_mean if passed else np.nan
+        })
+
+    validation = pd.DataFrame(records)
+    save_csv(validation, TABLES / "official_adjustment_factor_validation.csv")
+
+    prices = y[["Date", "Ticker", "Adj_Close"]].copy()
+    prices["Price_Source"] = "YAHOO_ADJ_CLOSE"
+    valid = validation[validation["Validation_Status"] == "PASS"]
+    reconstructed = valid[["Date", "Ticker", "Reconstructed_Adj_Close"]].rename(
+        columns={"Reconstructed_Adj_Close": "Adj_Close"}
+    )
+    reconstructed["Price_Source"] = "OFFICIAL_RECONSTRUCTED_ADJ_CLOSE"
+
+    prices = prices.merge(
+        reconstructed, on=["Date", "Ticker"], how="left",
+        suffixes=("", "_reconstructed"), validate="one_to_one"
+    )
+    fill = prices["Adj_Close"].isna() & prices["Adj_Close_reconstructed"].notna()
+    prices.loc[fill, "Adj_Close"] = prices.loc[fill, "Adj_Close_reconstructed"]
+    prices.loc[fill, "Price_Source"] = "OFFICIAL_RECONSTRUCTED_ADJ_CLOSE"
+    prices = prices.drop(columns=["Adj_Close_reconstructed"])
+
+    existing = pd.MultiIndex.from_frame(prices[["Date", "Ticker"]])
+    new_idx = pd.MultiIndex.from_frame(reconstructed[["Date", "Ticker"]])
+    new_rows = reconstructed.loc[~new_idx.isin(existing)]
+    if not new_rows.empty:
+        prices = pd.concat([prices, new_rows], ignore_index=True)
+
+    if prices.duplicated(["Date", "Ticker"]).any():
+        raise RuntimeError("Duplicate Date/Ticker after reconstruction.")
+    prices = prices.sort_values(["Ticker", "Date"])
+    save_csv(prices, PROC / "validated_adjusted_close_long.csv")
+    matrix = prices.pivot(index="Date", columns="Ticker", values="Adj_Close").sort_index()
+    matrix.to_csv(PROC / "validated_adjusted_close_matrix.csv", encoding="utf-8-sig")
+
+    log.info("Adjustment validation PASS=%d REVIEW_REQUIRED=%d reconstructed=%d",
+             int((validation["Validation_Status"] == "PASS").sum()),
+             int((validation["Validation_Status"] != "PASS").sum()),
+             int(fill.sum() + len(new_rows)))
+    return matrix, validation
+
+
+def construct_drp(matrix: pd.DataFrame, market: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    market_ret = market.drop_duplicates("Date").set_index("Date")["Market_TR_Return"].sort_index()
+    market_ret.index = pd.to_datetime(market_ret.index).normalize()
+    calendar = market_ret.index
+    prices = matrix.copy()
+    prices.index = pd.to_datetime(prices.index).normalize()
+    prices = prices.reindex(calendar)
+    stock_returns = prices.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
+
+    downside = market_ret.lt(0) & market_ret.notna()
+    rows = []
+    for end_pos, date in enumerate(calendar):
+        if end_pos + 1 < LOOKBACK:
+            continue
+        dates = calendar[end_pos - LOOKBACK + 1:end_pos + 1]
+        down_dates = dates[downside.reindex(dates).fillna(False).to_numpy()]
+        if len(down_dates) < MIN_DOWNSIDE:
+            continue
+        window = stock_returns.reindex(down_dates)
+        counts = window.count()
+        means = window.mean()
+        row = means.where(counts >= MIN_DOWNSIDE).to_dict()
+        row["Date"] = date
+        row["Downside_Market_Days"] = len(down_dates)
+        rows.append(row)
+
+    if not rows:
+        raise RuntimeError("No DRP observations met the lookback and minimum downside-day requirements.")
+    daily = pd.DataFrame(rows).set_index("Date").sort_index()
+    daily.index = pd.to_datetime(daily.index)
+    save_csv(daily.reset_index(), PROC / "drp_daily.csv")
+
+    valid_market_dates = market_ret[market_ret.notna()].index
+    month_end = pd.Series(valid_market_dates, index=valid_market_dates).groupby(
+        valid_market_dates.to_period("M")
+    ).max()
+    formation_dates = [d for d in month_end.tolist() if d in daily.index]
+    formation = daily.loc[formation_dates].copy()
+    formation.index.name = "Formation_Date"
+    save_csv(formation.reset_index(), PROC / "drp_monthly_formation.csv")
+    coverage = pd.DataFrame({
+        "Formation_Date": formation.index,
+        "Available_Stocks": formation[STOCKS].notna().sum(axis=1).to_numpy(),
+        "Downside_Market_Days": formation["Downside_Market_Days"].to_numpy()
+    })
+    save_csv(coverage, TABLES / "drp_formation_coverage.csv")
+    log.info("DRP daily rows=%d, monthly formations=%d", len(daily), len(formation))
+    return daily, formation
+
+
+def construct_drf(matrix: pd.DataFrame, formation: pd.DataFrame,
+                  market: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    prices = matrix.copy()
+    prices.index = pd.to_datetime(prices.index).normalize()
+    market_dates = pd.DatetimeIndex(pd.to_datetime(market["Date"]).dt.normalize())
+    market_dates = market_dates.drop_duplicates().sort_values()
+    month_end = pd.Series(market_dates, index=market_dates).groupby(
+        market_dates.to_period("M")
+    ).max().sort_index()
+    periods = list(month_end.index)
+
+    membership_rows, portfolio_rows, factor_rows = [], [], []
+    for form_date, signal_row in formation[STOCKS].iterrows():
+        signal = signal_row.dropna().sort_values(ascending=True)
+        if len(signal) < 15:
+            continue
+        labels = pd.qcut(
+            signal.rank(method="first"),
+            q=5,
+            labels=["Q1", "Q2", "Q3", "Q4", "Q5"]
+        )
+        members = pd.DataFrame({
+            "Ticker": labels.index,
+            "Portfolio": labels.astype(str).to_numpy(),
+            "DRP": signal.loc[labels.index].to_numpy()
+        })
+        members["Formation_Date"] = form_date
+        members["Available_Stocks"] = len(signal)
+        membership_rows.extend(members.to_dict("records"))
+
+        form_period = pd.Timestamp(form_date).to_period("M")
+        if form_period not in periods:
+            continue
+        form_i = periods.index(form_period)
+        if form_date not in prices.index:
+            continue
+
+        for h in HOLDING_PERIODS:
+            target_i = form_i + h
+            if target_i >= len(periods):
+                continue
+            target_date = month_end.iloc[target_i]
+            if target_date not in prices.index:
+                continue
+            p0 = prices.loc[form_date]
+            p1 = prices.loc[target_date]
+            rows_this_h = []
+            for q in ["Q1", "Q2", "Q3", "Q4", "Q5"]:
+                names = members.loc[members["Portfolio"] == q, "Ticker"].tolist()
+                valid_returns = []
+                for ticker in names:
+                    start_price, end_price = p0.get(ticker, np.nan), p1.get(ticker, np.nan)
+                    if pd.notna(start_price) and pd.notna(end_price) and start_price > 0 and end_price > 0:
+                        valid_returns.append(float(end_price / start_price - 1.0))
+                port_ret = float(np.mean(valid_returns)) if valid_returns else np.nan
+                rec = {
+                    "Formation_Date": form_date, "Target_Date": target_date,
+                    "Holding_Months": h, "Portfolio": q,
+                    "Portfolio_Return": port_ret,
+                    "Constituent_Count": len(valid_returns)
+                }
+                portfolio_rows.append(rec)
+                rows_this_h.append(rec)
+            qret = {x["Portfolio"]: x["Portfolio_Return"] for x in rows_this_h}
+            q1, q5 = qret.get("Q1", np.nan), qret.get("Q5", np.nan)
+            factor_rows.append({
+                "Formation_Date": form_date, "Target_Date": target_date,
+                "Holding_Months": h, "Q1_Return": q1, "Q5_Return": q5,
+                "DRF_Q5_minus_Q1": q5 - q1 if pd.notna(q1) and pd.notna(q5) else np.nan
+            })
+
+    membership = pd.DataFrame(membership_rows)
+    portfolio = pd.DataFrame(portfolio_rows)
+    factors = pd.DataFrame(factor_rows)
+    if membership.empty or factors.empty:
+        raise RuntimeError("DRF portfolios/factor returns are empty; check signal coverage.")
+    save_csv(membership, TABLES / "drf_portfolio_membership.csv")
+    save_csv(portfolio, TABLES / "drf_portfolio_forward_returns.csv")
+    save_csv(factors, PROC / "drf_factor_returns_by_horizon.csv")
+
+    main = factors[factors["Holding_Months"] == 1].dropna(
+        subset=["DRF_Q5_minus_Q1"]
+    ).sort_values("Target_Date").copy()
+    main["DRF_Cumulative_Sum"] = main["DRF_Q5_minus_Q1"].cumsum()
+    save_csv(main, PROC / "drf_monthly_factor.csv")
+
+    if not main.empty:
+        fig, ax = plt.subplots(figsize=(12, 5))
+        ax.plot(pd.to_datetime(main["Target_Date"]), main["DRF_Cumulative_Sum"])
+        ax.axhline(0, linewidth=1)
+        ax.set_title("DRF Q5-Q1 Cumulative Spread (1-Month Holding)")
+        ax.set_xlabel("Date")
+        ax.set_ylabel("Cumulative factor return (sum of monthly spreads)")
+        ax.grid(True, alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(FIGURES / "drf_cumulative_return.png", dpi=160)
+        plt.close(fig)
+
+    r = main["DRF_Q5_minus_Q1"].dropna()
+    stats = {
+        "Observations": int(r.count()),
+        "Mean_Monthly_Spread": float(r.mean()) if len(r) else np.nan,
+        "Monthly_Std": float(r.std(ddof=1)) if len(r) > 1 else np.nan,
+        "Annualized_Mean_Arithmetic": float(r.mean() * 12) if len(r) else np.nan,
+        "Annualized_Volatility": float(r.std(ddof=1) * math.sqrt(12)) if len(r) > 1 else np.nan,
+        "Annualized_Sharpe_Zero_RF": float(r.mean() / r.std(ddof=1) * math.sqrt(12))
+            if len(r) > 1 and r.std(ddof=1) > 0 else np.nan,
+        "T_Statistic_Mean_Zero": float(r.mean() / (r.std(ddof=1) / math.sqrt(len(r))))
+            if len(r) > 1 and r.std(ddof=1) > 0 else np.nan,
+        "Cumulative_Spread_Sum": float(r.sum()) if len(r) else np.nan
+    }
+    save_csv(pd.DataFrame([stats]), TABLES / "drf_factor_summary.csv")
+    horizon_summary = factors.groupby("Holding_Months")["DRF_Q5_minus_Q1"].agg(
+        Observations="count", Mean="mean", Std="std", Min="min", Max="max"
+    ).reset_index()
+    save_csv(horizon_summary, TABLES / "drf_horizon_summary.csv")
+    log.info("DRF one-month observations=%d, mean monthly spread=%.6f",
+             stats["Observations"], stats["Mean_Monthly_Spread"])
+    return membership, main
+
+
+def write_run_manifest(yahoo: pd.DataFrame, market: pd.DataFrame,
+                       validation: pd.DataFrame, formation: pd.DataFrame) -> None:
+    manifest = {
+        "project": "DRF Taiwan Equity Research",
+        "data_start": str(DATA_START.date()),
+        "research_start": str(RESEARCH_START.date()),
+        "data_end_observed": str(pd.to_datetime(yahoo["Date"]).max().date()),
+        "market_index": "TWSE MFI94U - 發行量加權股價報酬指數",
+        "lookback_market_sessions": LOOKBACK,
+        "minimum_downside_days": MIN_DOWNSIDE,
+        "minimum_adjustment_overlap": MIN_OVERLAP,
+        "adjustment_factor_cv_max": FACTOR_CV_MAX,
+        "stocks": STOCKS,
+        "stock_count": len(STOCKS),
+        "market_observations": int(len(market)),
+        "yahoo_rows": int(len(yahoo)),
+        "adjustment_validation_pass": int((validation["Validation_Status"] == "PASS").sum()) if not validation.empty else 0,
+        "adjustment_validation_review": int((validation["Validation_Status"] != "PASS").sum()) if not validation.empty else 0,
+        "monthly_formations": int(len(formation)),
+        "survivorship_bias_warning": (
+            "The universe is a fixed 30-stock pilot sample, not point-in-time constituents. "
+            "Delisting and historical constituent effects are not fully addressed."
+        ),
+        "reproducibility_note": (
+            "Raw data are re-downloaded from public providers at each run; provider revisions "
+            "may change historical observations. Workflow artifacts preserve this run's outputs."
+        )
+    }
+    (REPORTS / "run_manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def main() -> None:
+    log.info("===== DRF GitHub Actions pipeline started =====")
+    session = requests.Session()
+    session.headers.update({"User-Agent": "Mozilla/5.0 (compatible; DRFResearch/1.0)"})
+
+    yahoo = download_yahoo()
+    market = download_market_total_return(session)
+    official_month, tasks = supplement_missing_prices(yahoo, market, session)
+    matrix, validation = validate_and_build_prices(yahoo, official_month, tasks)
+    daily, formation = construct_drp(matrix, market)
+    membership, main_factor = construct_drf(matrix, formation, market)
+    write_run_manifest(yahoo, market, validation, formation)
+
+    summary = {
+        "yahoo_rows": len(yahoo),
+        "market_rows": len(market),
+        "official_targets": len(tasks),
+        "official_month_rows": len(official_month),
+        "validation_pass": int((validation["Validation_Status"] == "PASS").sum()) if not validation.empty else 0,
+        "validation_review": int((validation["Validation_Status"] != "PASS").sum()) if not validation.empty else 0,
+        "drp_daily_rows": len(daily),
+        "monthly_formations": len(formation),
+        "drf_monthly_rows": len(main_factor),
+        "status": "COMPLETED_WITH_REVIEW_ITEMS" if (
+            not validation.empty and (validation["Validation_Status"] != "PASS").any()
+        ) else "COMPLETED"
+    }
+    (REPORTS / "run_summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    log.info("===== DRF pipeline completed: %s =====", json.dumps(summary, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        log.error("DRF pipeline failed:\n%s", traceback.format_exc())
+        raise
