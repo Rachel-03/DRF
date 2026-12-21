@@ -1,5 +1,7 @@
 # DRF Taiwan Equity Research
 
+> **執行方式提醒：** `DRF_Taiwan_Equity_Research.ipynb` 是先前 Colab 開發過程的歷史紀錄，不是 GitHub Actions 的執行入口。正式研究請執行 `run_drf.py`，並從 GitHub Actions 下載輸出 artifact；不需要開啟或執行 Notebook。
+
 台灣股票下跌抗跌因子（Downside Resilience Factor, DRF）研究專案。此版本以 **GitHub Actions** 作為唯一執行環境，不需要 Google Colab 或 Google Drive。
 
 ## 執行方式
