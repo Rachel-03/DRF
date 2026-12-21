@@ -766,6 +766,99 @@ def write_run_manifest(yahoo: pd.DataFrame, market: pd.DataFrame,
     )
 
 
+def write_empirical_report(validation: pd.DataFrame, formation: pd.DataFrame,
+                           main_factor: pd.DataFrame) -> None:
+    """Write a concise, data-driven Chinese empirical summary into the artifact."""
+    summary_path = TABLES / "drf_factor_summary.csv"
+    horizon_path = TABLES / "drf_horizon_summary.csv"
+    stats_df = pd.read_csv(summary_path)
+    stats = stats_df.iloc[0].to_dict() if not stats_df.empty else {}
+    horizons = pd.read_csv(horizon_path) if horizon_path.exists() else pd.DataFrame()
+    review_counts = (
+        validation.loc[validation["Validation_Status"] != "PASS", "Review_Reasons"]
+        .fillna("UNCLASSIFIED").value_counts()
+        if not validation.empty and "Review_Reasons" in validation.columns
+        else pd.Series(dtype=int)
+    )
+    def pct(key: str) -> str:
+        value = stats.get(key, np.nan)
+        return f"{value:.4%}" if pd.notna(value) else "N/A"
+    def num(key: str, digits: int = 4) -> str:
+        value = stats.get(key, np.nan)
+        return f"{value:.{digits}f}" if pd.notna(value) else "N/A"
+
+    horizon_lines = [
+        "| 持有期間（月） | 觀測數 | 平均 Q5−Q1 | 標準差 | 最小值 | 最大值 |",
+        "|---:|---:|---:|---:|---:|---:|"
+    ]
+    if not horizons.empty:
+        for row in horizons.itertuples(index=False):
+            horizon_lines.append(
+                f"| {int(row.Holding_Months)} | {int(row.Observations)} | "
+                f"{row.Mean:.4%} | {row.Std:.4%} | {row.Min:.4%} | {row.Max:.4%} |"
+            )
+    review_lines = [f"- {reason}: {int(count)} 筆" for reason, count in review_counts.items()]
+    if not review_lines:
+        review_lines = ["- 本次沒有待檢查資料。"]
+
+    report = f"""# 台灣股票下跌抗跌因子（DRF）實證研究摘要
+
+> 本文件由 GitHub Actions 依本次下載資料自動產生。正式報告引用數字前，請確認本次 workflow 成功完成，並保留對應 artifact。
+
+## 一、研究設計
+- 樣本：固定 30 檔台灣上市櫃股票（25 檔 TWSE、5 檔 TPEx）。
+- 原始資料期間：2013 年起；正式研究期間：2014 年起（以可取得資料為準）。
+- 市場基準：TWSE MFI94U 發行量加權股價報酬指數。
+- DRP：最近 252 個官方市場交易日中，市場報酬為負的交易日，計算個股平均日報酬；至少需 30 個有效下跌日。
+- 投資組合：每月底依 DRP 由低至高分成五組，等權重配置。
+- DRF：Q5（相對抗跌組）減 Q1（相對不抗跌組）。
+- 前瞻持有期間：1、2、3、6、12、24 個月。
+
+## 二、資料品質
+- 價格驗證通過：{int((validation["Validation_Status"] == "PASS").sum()) if not validation.empty else 0} 筆。
+- 待人工檢查：{int((validation["Validation_Status"] != "PASS").sum()) if not validation.empty else 0} 筆。
+- 月底形成次數：{len(formation)} 次。
+- 待檢查原因：
+{chr(10).join(review_lines)}
+
+官方 API 失敗、API 查無資料、調整因子不穩定等狀況不得直接視為同一種資料錯誤；未通過驗證的價格不會被程式自動重建。
+
+## 三、主要實證結果（一個月持有期）
+- 觀測數：{int(stats.get("Observations", 0))}.
+- 平均月因子價差：{pct("Mean_Monthly_Spread")}.
+- 月因子價差標準差：{pct("Monthly_Std")}.
+- 年化波動度（描述性換算）：{pct("Annualized_Volatility")}.
+- 零無風險利率年化 Sharpe（描述性指標）：{num("Annualized_Sharpe_Zero_RF")}.
+- 一般 t 統計量：{num("T_Statistic_Mean_Zero")}.
+- Newey–West HAC 落後期數：{int(stats.get("NW_Lags", 0))}.
+- Newey–West 平均數標準誤：{num("NW_SE_Mean", 6)}.
+- Newey–West t 統計量：{num("NW_T_Statistic", 4)}.
+
+目前結果應以平均價差與 HAC 檢定共同判讀；若平均價差接近零且 HAC t 值不顯著，不能宣稱 DRF 存在穩定正向溢酬。
+
+## 四、不同持有期間結果
+{chr(10).join(horizon_lines)}
+
+注意：2 至 24 個月報酬是不同形成月份的前瞻持有期報酬，期間彼此重疊，不能視為獨立樣本，也不應直接以觀測筆數套用一般獨立樣本推論。
+
+## 五、極端月份與穩健性檢查
+- 個股貢獻明細請查看 `results/tables/drf_extreme_month_constituent_audit.csv`。
+- 資料調整稽核請查看 `results/tables/official_adjustment_factor_validation.csv`。
+- 本版本尚未完成完整 CAPM、Fama–French 三因子／五因子迴歸、Fama–MacBeth、交易成本與完整投資組合穩健性檢定。
+
+## 六、研究限制
+1. 固定 30 檔股票並非逐年 point-in-time 成分股，可能存在存續者偏誤及樣本選擇偏誤。
+2. 價格來源以 Yahoo Finance 調整後價格為主，官方原始收盤價只在調整因子通過條件時重建缺漏。
+3. 多月持有期報酬彼此重疊。
+4. 尚未納入交易成本、流動性限制與完整因子模型控制。
+5. 資料供應商可能修訂歷史資料；研究結果應與本次 artifact 一併保存。
+
+## 七、結論撰寫原則
+本研究目前定位為固定樣本下的 DRF 初步因子建構與實證檢驗。若平均價差或 HAC 檢定未達統計顯著，應如實表述「目前樣本未提供足夠證據支持穩定正向因子溢酬」，而不是將不顯著結果解讀為因子已被證明無效。
+"""
+    (REPORTS / "drf_empirical_summary.md").write_text(report, encoding="utf-8")
+
+
 def main() -> None:
     log.info("===== DRF GitHub Actions pipeline started =====")
     session = requests.Session()
@@ -778,6 +871,7 @@ def main() -> None:
     daily, formation = construct_drp(matrix, market)
     membership, main_factor = construct_drf(matrix, formation, market)
     write_run_manifest(yahoo, market, validation, formation)
+    write_empirical_report(validation, formation, main_factor)
 
     summary = {
         "yahoo_rows": len(yahoo),
