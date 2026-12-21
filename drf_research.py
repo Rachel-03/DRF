@@ -19,7 +19,7 @@ import statsmodels.api as sm
 @dataclass(frozen=True)
 class ResearchConfig:
     start_date: str = "2015-01-01"
-    end_date: str = "2025-12-31"
+    end_date: str = "2026-11-30"
     drp_lookback_days: int = 252
     min_downside_days: int = 30
     min_beta_days: int = 60
@@ -959,7 +959,7 @@ def main() -> None:
     parser.add_argument("--factors", help="Monthly RF/MKT/SMB/HML/RMW/CMA CSV")
     parser.add_argument("--characteristics", help="Point-in-time firm data CSV")
     parser.add_argument("--start", default="2015-01-01")
-    parser.add_argument("--end", default="2025-12-31")
+    parser.add_argument("--end", default="2026-11-30")
     parser.add_argument("--lookback", type=int, default=252)
     parser.add_argument("--min-downside-days", type=int, default=30)
     parser.add_argument("--cost-bps", type=float, default=10.0)

@@ -48,9 +48,42 @@ series, and point-in-time accounting data are not included in this repository.
 Do not treat a run on the pilot data as final evidence or infer missing factor
 results as zero. Include at least 252 market sessions before the first formation
 date for DRP/beta estimation, plus enough future observations to cover the
-holding horizon. For example, a 24-month return formed in December 2025 requires
-prices through December 2027; `forward_return_coverage.csv` reports the usable
+holding horizon. For example, a 24-month return formed in November 2026 requires
+prices through November 2028; `forward_return_coverage.csv` reports the usable
 sample for each horizon rather than silently filling unavailable outcomes.
+
+## Six-table source database audit
+
+Before adapting raw official downloads for the analysis engine, place the
+following normalized tables in one directory:
+
+`stock_master.csv`, `daily_prices.csv`, `corporate_actions.csv`,
+`monthly_fundamentals.csv`, `market_returns.csv`, and `risk_free_rates.csv`.
+Their required columns are defined in `drf_data_quality.py` and documented
+above. `stock_id` must be a stable historical identifier, not a recycled ticker
+symbol. `market_total_return` is a daily decimal return; `market_index` is the
+corresponding positive index level. `annual_rate` and `monthly_rf` must be
+decimals. `delisting_payment` is an optional corporate-action field, but still
+requires manual source reconciliation.
+
+Run the non-destructive quality audit first:
+
+```bash
+python drf_data_quality.py \
+  --data-dir data/source \
+  --output-dir data_audit \
+  --start 2014-01-01 \
+  --end 2026-11-30
+```
+
+The audit reports duplicate records, listing-period and market-calendar
+consistency, active-security coverage, zero-volume observations, extreme
+adjusted returns, corporate-action exceptions, announcement-date availability,
+and risk-free-rate coverage. Extreme returns and unexplained date gaps are
+flagged for investigation, not removed or filled. The audit is a validation
+step; source-specific downloading and converting these six raw tables into
+analysis inputs remains dependent on the official export formats and factor
+construction choices.
 
 ## Run locally or in Colab
 
@@ -64,7 +97,7 @@ python drf_research.py \
   --output results
 ```
 
-In Colab, upload/mount the same four source files and run the command with their
+In Colab, upload/mount the same four prepared analysis files and run the command with their
 paths. The program fails explicitly on malformed data or duplicate records and
 writes panel, data-quality and forward-return coverage, portfolio/cumulative-wealth,
 IC, factor-alpha, robustness, and Fama–MacBeth tables as CSV files.
