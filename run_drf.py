@@ -287,14 +287,27 @@ def download_tpex_month(session: requests.Session, ticker: str, period: pd.Perio
 def supplement_missing_prices(yahoo: pd.DataFrame, market: pd.DataFrame,
                               session: requests.Session) -> tuple[pd.DataFrame, pd.DataFrame]:
     market_dates = pd.DatetimeIndex(market.loc[market["Market_TR_Index"].notna(), "Date"])
-    yahoo_dates = {
-        ticker: set(pd.to_datetime(g["Date"]).dt.normalize())
-        for ticker, g in yahoo[yahoo["Ticker"].isin(STOCKS)].groupby("Ticker")
+    yahoo_stock = yahoo[yahoo["Ticker"].isin(STOCKS)].copy()
+    yahoo_stock["Date"] = pd.to_datetime(yahoo_stock["Date"]).dt.normalize()
+    yahoo_groups = {
+        ticker: group
+        for ticker, group in yahoo_stock.groupby("Ticker")
     }
     tasks = []
     for ticker in STOCKS:
-        for date in market_dates:
-            if date not in yahoo_dates.get(ticker, set()):
+        group = yahoo_groups.get(ticker)
+        if group is None or group.empty:
+            continue
+        observed_dates = set(group["Date"])
+        # Only investigate gaps inside the ticker's observed Yahoo history.
+        # This avoids treating pre-listing or post-delisting dates as missing prices.
+        first_seen = group["Date"].min()
+        last_seen = group["Date"].max()
+        eligible_market_dates = market_dates[
+            (market_dates >= first_seen) & (market_dates <= last_seen)
+        ]
+        for date in eligible_market_dates:
+            if date not in observed_dates:
                 tasks.append({
                     "Date": date, "Ticker": ticker,
                     "YearMonth": date.strftime("%Y%m"),
