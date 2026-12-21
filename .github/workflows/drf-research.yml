@@ -7,7 +7,8 @@ on:
       - main
     paths:
       - "run_drf.py"
-      - "run_factor_models.py"\n      - "run_fama_macbeth.py"
+      - "run_factor_models.py"
+      - "run_fama_macbeth.py"
       - "requirements.txt"
       - ".github/workflows/drf-research.yml"
 
@@ -54,7 +55,8 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           python run_drf.py
-          python run_factor_models.py\n          python run_fama_macbeth.py
+          python run_factor_models.py
+          python run_fama_macbeth.py
 
       - name: Add run summary to GitHub Actions
         if: always()
@@ -65,6 +67,10 @@ jobs:
             if [ -f outputs/reports/factor_model_summary.json ]; then
               echo "## CAPM / FF3 comparison" >> "$GITHUB_STEP_SUMMARY"
               cat outputs/reports/factor_model_summary.json >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if [ -f outputs/reports/fama_macbeth_summary.json ]; then
+              echo "## Fama-MacBeth summary" >> "$GITHUB_STEP_SUMMARY"
+              cat outputs/reports/fama_macbeth_summary.json >> "$GITHUB_STEP_SUMMARY"
             fi
           else
             echo "## DRF research summary" >> "$GITHUB_STEP_SUMMARY"
