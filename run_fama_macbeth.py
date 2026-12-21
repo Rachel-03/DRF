@@ -52,7 +52,10 @@ def main():
     month_ends = pd.Series(daily.index, index=daily.index).groupby(daily.index.to_period("M")).max()
     dates = list(month_ends.values)
     rows = []
-    for j in range(252, len(dates)-1):
+    # Iterate over monthly formation dates; the 252-day lookback is applied
+    # to daily history below (hist = daily.loc[:form_date].tail(252)).
+    # Starting at 252 here would incorrectly skip 252 MONTHS and leave no sample.
+    for j in range(0, len(dates)-1):
         form_date, target_date = pd.Timestamp(dates[j]), pd.Timestamp(dates[j+1])
         if form_date not in drp.index:
             continue
