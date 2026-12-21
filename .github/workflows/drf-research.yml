@@ -44,6 +44,9 @@ jobs:
           python --version
           pip show pandas yfinance requests matplotlib
 
+      - name: Check Python syntax
+        run: python -m py_compile run_drf.py
+
       - name: Run DRF research pipeline
         env:
           TZ: Asia/Taipei
