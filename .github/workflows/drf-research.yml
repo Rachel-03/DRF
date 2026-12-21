@@ -1,0 +1,72 @@
+name: DRF Taiwan Equity Research
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "run_drf.py"
+      - "requirements.txt"
+      - ".github/workflows/drf-research.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drf-research-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-drf-factor:
+    name: Download data and construct DRP / DRF
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify runtime
+        run: |
+          python --version
+          pip show pandas yfinance requests matplotlib
+
+      - name: Run DRF research pipeline
+        env:
+          TZ: Asia/Taipei
+          PYTHONUNBUFFERED: "1"
+        run: python run_drf.py
+
+      - name: Add run summary to GitHub Actions
+        if: always()
+        run: |
+          if [ -f outputs/reports/run_summary.json ]; then
+            echo "## DRF research summary" >> "$GITHUB_STEP_SUMMARY"
+            cat outputs/reports/run_summary.json >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## DRF research summary" >> "$GITHUB_STEP_SUMMARY"
+            echo "No run summary was generated. Check the job logs." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload research outputs and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: drf-research-results
+          path: outputs/
+          if-no-files-found: warn
+          retention-days: 30
+          compression-level: 6
