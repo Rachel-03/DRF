@@ -7,6 +7,7 @@ on:
       - main
     paths:
       - "run_drf.py"
+      - "run_factor_models.py"
       - "requirements.txt"
       - ".github/workflows/drf-research.yml"
 
@@ -45,13 +46,15 @@ jobs:
           pip show pandas yfinance requests matplotlib
 
       - name: Check Python syntax
-        run: python -m py_compile run_drf.py
+        run: python -m py_compile run_drf.py run_factor_models.py
 
       - name: Run DRF research pipeline
         env:
           TZ: Asia/Taipei
           PYTHONUNBUFFERED: "1"
-        run: python run_drf.py
+        run: |
+          python run_drf.py
+          python run_factor_models.py
 
       - name: Add run summary to GitHub Actions
         if: always()
@@ -59,6 +62,10 @@ jobs:
           if [ -f outputs/reports/run_summary.json ]; then
             echo "## DRF research summary" >> "$GITHUB_STEP_SUMMARY"
             cat outputs/reports/run_summary.json >> "$GITHUB_STEP_SUMMARY"
+            if [ -f outputs/reports/factor_model_summary.json ]; then
+              echo "## CAPM / FF3 comparison" >> "$GITHUB_STEP_SUMMARY"
+              cat outputs/reports/factor_model_summary.json >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
             echo "## DRF research summary" >> "$GITHUB_STEP_SUMMARY"
             echo "No run summary was generated. Check the job logs." >> "$GITHUB_STEP_SUMMARY"
