@@ -430,6 +430,40 @@ def validate_and_build_prices(yahoo: pd.DataFrame, official_month: pd.DataFrame,
         })
 
     validation = pd.DataFrame(records)
+
+    # Explain every non-pass row; API failure and API success-with-no-row are
+    # deliberately kept distinct from adjustment-factor validation failures.
+    audit_path = TABLES / "official_price_retrieval_audit.csv"
+    if audit_path.exists() and not validation.empty:
+        api_audit = pd.read_csv(audit_path)
+        if not api_audit.empty:
+            api_audit["YearMonth"] = api_audit["YearMonth"].astype(str)
+            validation["YearMonth"] = pd.to_datetime(validation["Date"]).dt.strftime("%Y%m")
+            validation = validation.merge(
+                api_audit[["Ticker", "YearMonth", "Status"]].rename(columns={"Status": "API_Status"}),
+                on=["Ticker", "YearMonth"], how="left"
+            )
+    if "API_Status" not in validation.columns:
+        validation["API_Status"] = "NOT_RECORDED"
+
+    def review_reason(row: pd.Series) -> str:
+        reasons = []
+        if pd.isna(row.get("Official_Close")) or row.get("Official_Close", 0) <= 0:
+            api_status = row.get("API_Status", "")
+            if api_status == "API_FAILED":
+                reasons.append("OFFICIAL_API_FAILED")
+            elif api_status == "API_OK_NO_ROWS":
+                reasons.append("OFFICIAL_API_NO_ROWS")
+            else:
+                reasons.append("OFFICIAL_PRICE_NOT_FOUND")
+        if row.get("Overlap_Count", 0) < MIN_OVERLAP:
+            reasons.append("INSUFFICIENT_OVERLAP")
+        elif pd.isna(row.get("Factor_CV")) or row.get("Factor_CV") > FACTOR_CV_MAX:
+            reasons.append("UNSTABLE_ADJUSTMENT_FACTOR")
+        if bool(row.get("Corporate_Action_Nearby", False)):
+            reasons.append("CORPORATE_ACTION_NEARBY")
+        return "|".join(reasons) if reasons else "PASS"
+    validation["Review_Reasons"] = validation.apply(review_reason, axis=1)
     save_csv(validation, TABLES / "official_adjustment_factor_validation.csv")
 
     prices = y[["Date", "Ticker", "Adj_Close"]].copy()
@@ -517,6 +551,28 @@ def construct_drp(matrix: pd.DataFrame, market: pd.DataFrame) -> tuple[pd.DataFr
     save_csv(coverage, TABLES / "drp_formation_coverage.csv")
     log.info("DRP daily rows=%d, monthly formations=%d", len(daily), len(formation))
     return daily, formation
+
+
+def newey_west_mean_test(series: pd.Series, max_lags: int | None = None) -> dict:
+    """Newey-West HAC test of whether the time-series mean equals zero."""
+    x = pd.to_numeric(series, errors="coerce").dropna().to_numpy(dtype=float)
+    n = len(x)
+    if n < 3:
+        return {"NW_Lags": 0, "NW_SE_Mean": np.nan, "NW_T_Statistic": np.nan}
+    x = x - x.mean()
+    if max_lags is None:
+        max_lags = int(math.floor(4 * (n / 100) ** (2 / 9)))
+    max_lags = max(0, min(max_lags, n - 1))
+    gamma0 = float(np.dot(x, x) / n)
+    long_run_variance = gamma0
+    for lag in range(1, max_lags + 1):
+        gamma = float(np.dot(x[lag:], x[:-lag]) / n)
+        weight = 1.0 - lag / (max_lags + 1.0)
+        long_run_variance += 2.0 * weight * gamma
+    long_run_variance = max(long_run_variance, 0.0)
+    se_mean = math.sqrt(long_run_variance / n)
+    t_stat = float(series.dropna().mean() / se_mean) if se_mean > 0 else np.nan
+    return {"NW_Lags": max_lags, "NW_SE_Mean": se_mean, "NW_T_Statistic": t_stat}
 
 
 def construct_drf(matrix: pd.DataFrame, formation: pd.DataFrame,
@@ -630,7 +686,44 @@ def construct_drf(matrix: pd.DataFrame, formation: pd.DataFrame,
             if len(r) > 1 and r.std(ddof=1) > 0 else np.nan,
         "Cumulative_Spread_Sum": float(r.sum()) if len(r) else np.nan
     }
+    stats.update(newey_west_mean_test(r))
     save_csv(pd.DataFrame([stats]), TABLES / "drf_factor_summary.csv")
+
+    # Audit constituent-level contributions for the ten most extreme monthly
+    # Q5-Q1 spreads. This is diagnostic output, not an outlier deletion rule.
+    extreme_dates = main.reindex(
+        main["DRF_Q5_minus_Q1"].abs().sort_values(ascending=False).head(10).index
+    )["Target_Date"].tolist()
+    member_rows = []
+    membership_path = TABLES / "drf_portfolio_membership.csv"
+    # Membership is available in memory through the local list assembled above.
+    membership_df = pd.DataFrame(membership_rows)
+    for target_date in extreme_dates:
+        target_date = pd.Timestamp(target_date)
+        candidates = factors[
+            (factors["Holding_Months"] == 1) &
+            (pd.to_datetime(factors["Target_Date"]) == target_date)
+        ]
+        if candidates.empty:
+            continue
+        form_date = pd.Timestamp(candidates.iloc[0]["Formation_Date"])
+        if form_date not in prices.index or target_date not in prices.index:
+            continue
+        p0, p1 = prices.loc[form_date], prices.loc[target_date]
+        selected = membership_df[
+            pd.to_datetime(membership_df["Formation_Date"]) == form_date
+        ]
+        for item in selected.itertuples(index=False):
+            a, b = p0.get(item.Ticker, np.nan), p1.get(item.Ticker, np.nan)
+            stock_ret = float(b / a - 1.0) if pd.notna(a) and pd.notna(b) and a > 0 and b > 0 else np.nan
+            if item.Portfolio in ("Q1", "Q5"):
+                member_rows.append({
+                    "Formation_Date": form_date, "Target_Date": target_date,
+                    "Portfolio": item.Portfolio, "Ticker": item.Ticker,
+                    "DRP": item.DRP, "Stock_Return": stock_ret
+                })
+    save_csv(pd.DataFrame(member_rows), TABLES / "drf_extreme_month_constituent_audit.csv")
+
     horizon_summary = factors.groupby("Holding_Months")["DRF_Q5_minus_Q1"].agg(
         Observations="count", Mean="mean", Std="std", Min="min", Max="max"
     ).reset_index()
