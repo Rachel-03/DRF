@@ -3,3 +3,4 @@ pandas>=2.2,<3
 matplotlib>=3.8,<4
 requests>=2.31,<3
 yfinance>=0.2.50,<2
+tabulate>=0.9,<1
