@@ -143,7 +143,7 @@ def download_yahoo() -> pd.DataFrame:
                 end=end_str,
                 auto_adjust=False,
                 actions=True,
-                repair=True
+                repair=False
             )
             if hist.empty:
                 failed.append({"Ticker": ticker, "Error": "EMPTY_HISTORY"})
