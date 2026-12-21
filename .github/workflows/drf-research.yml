@@ -7,7 +7,7 @@ on:
       - main
     paths:
       - "run_drf.py"
-      - "run_factor_models.py"
+      - "run_factor_models.py"\n      - "run_fama_macbeth.py"
       - "requirements.txt"
       - ".github/workflows/drf-research.yml"
 
@@ -46,7 +46,7 @@ jobs:
           pip show pandas yfinance requests matplotlib
 
       - name: Check Python syntax
-        run: python -m py_compile run_drf.py run_factor_models.py
+        run: python -m py_compile run_drf.py run_factor_models.py run_fama_macbeth.py
 
       - name: Run DRF research pipeline
         env:
@@ -54,7 +54,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           python run_drf.py
-          python run_factor_models.py
+          python run_factor_models.py\n          python run_fama_macbeth.py
 
       - name: Add run summary to GitHub Actions
         if: always()
