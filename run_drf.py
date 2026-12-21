@@ -73,7 +73,7 @@ TWSE_STOCKS = [
 ]
 TPEX_STOCKS = ["6488.TWO", "5347.TWO", "3105.TWO", "6147.TWO", "8299.TWO"]
 STOCKS = TWSE_STOCKS + TPEX_STOCKS
-TICKERS = STOCKS + [MARKET_TICKER]
+TICKERS = STOCKS
 
 logging.basicConfig(
     level=logging.INFO,
@@ -130,8 +130,7 @@ def request_json(session: requests.Session, url: str, params: dict,
 
 
 def download_yahoo() -> pd.DataFrame:
-    end_exclusive = (pd.Timestamp.now(tz="Asia/Taipei").date() + pd.Timedelta(days=1))
-    end_str = pd.Timestamp(end_exclusive).strftime("%Y-%m-%d")
+    end_str = (pd.Timestamp.now(tz="Asia/Taipei").normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     rows = []
     failed = []
     log.info("Downloading %d Yahoo symbols from %s to %s (end exclusive)",
@@ -223,7 +222,13 @@ def download_market_total_return(session: requests.Session) -> pd.DataFrame:
     log.info("Official MFI94U rows=%d, range=%s to %s, failed months=%d",
              len(market), market["Date"].min().date(), market["Date"].max().date(), len(failures))
     if len(failures) > 0:
-        log.warning("Some MFI94U months failed. Check market_download_failures.csv.")
+        raise RuntimeError(
+            f"{len(failures)} MFI94U months failed. "
+            "Stopping to avoid calculating DRP on an incomplete market calendar; "
+            "see outputs/results/tables/market_download_failures.csv."
+        )
+    if market["Date"].min() > DATA_START + pd.Timedelta(days=31):
+        raise RuntimeError("Official market index starts too late; the 252-session prehistory is incomplete.")
     return market
 
 
